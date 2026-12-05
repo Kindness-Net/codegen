@@ -65,6 +65,7 @@ private:
 	QMap<int, bool> pxValues_;
 	QMap<std::string, int> fontFamilies_;
 	QMap<QString, int> iconMasks_; // icon file -> index
+	QMap<QString, QPair<int, int>> iconPackMasks_;
 	std::map<QString, int, std::greater<QString>> paletteIndices_;
 
 };

@@ -369,8 +369,21 @@ QString Generator::valueAssignmentCode(
 			}
 			auto color = valueAssignmentCode(part.color);
 			auto padding = valueAssignmentCode(part.padding);
-			parts.push_back(QString("MonoIcon{ &iconMask%1, %2, %3 }").arg(
-				QString::number(maskIndex),
+			auto mask = QString("&iconMask%1").arg(maskIndex);
+			if (const auto i = iconPackMasks_.constFind(part.filename);
+					i != iconPackMasks_.cend()) {
+				const auto optionalMask = [](int index) {
+					return index
+						? QString("&iconMask%1").arg(index)
+						: QString("nullptr");
+				};
+				mask = QString("SelectIconPackMask(%1, %2, %3)").arg(
+					mask,
+					optionalMask(i->first),
+					optionalMask(i->second));
+			}
+			parts.push_back(QString("MonoIcon{ %1, %2, %3 }").arg(
+				mask,
 				color,
 				padding));
 		}
@@ -1105,6 +1118,29 @@ QByteArray iconMaskValueSize(int width, int height) {
 	return (name == "flip_horizontal") || (name == "flip_vertical");
 }
 
+[[nodiscard]] QString iconPackVariantPath(
+		const QString &filepath,
+		QLatin1String pack) {
+	if (filepath.startsWith("size://")) {
+		return {};
+	}
+	const auto absolute = QDir::cleanPath(QFileInfo(filepath).absoluteFilePath());
+	const auto root = absolute.lastIndexOf("/icons/");
+	if (root < 0) {
+		return {};
+	}
+	const auto modifiers = QFileInfo(absolute).fileName().split('-').mid(1);
+	for (const auto &modifier : modifiers) {
+		if (!IsFlipModifier(modifier) && !GetSizeModifier(modifier)) {
+			return {};
+		}
+	}
+	const auto relative = root + 7;
+	const auto variant = absolute.left(relative)
+		+ "packs/" + pack + '/' + absolute.mid(relative);
+	return iconMaskSvgPath(variant).isEmpty() ? QString() : variant;
+}
+
 // 同一 svg 的不同翻转组合必须各自内嵌一份，故并入去重键。
 [[nodiscard]] QString iconMaskSvgFlips(const QString &filepath) {
 	auto result = QStringList();
@@ -1395,6 +1431,23 @@ bool Generator::collectUniqueValues() {
 				pxValues_.insert(p.bottom, true);
 				if (!iconMasks_.contains(part.filename)) {
 					iconMasks_.insert(part.filename, ++iconMaskIndex);
+					const auto addVariant = [&](QLatin1String pack) {
+						const auto path = iconPackVariantPath(part.filename, pack);
+						if (path.isEmpty()) {
+							return 0;
+						}
+						if (const auto i = iconMasks_.constFind(path);
+								i != iconMasks_.cend()) {
+							return *i;
+						}
+						iconMasks_.insert(path, ++iconMaskIndex);
+						return iconMaskIndex;
+					};
+					const auto solar = addVariant(QLatin1String("solar"));
+					const auto remix = addVariant(QLatin1String("remix"));
+					if (solar || remix) {
+						iconPackMasks_.insert(part.filename, { solar, remix });
+					}
 				}
 			}
 		} break;
