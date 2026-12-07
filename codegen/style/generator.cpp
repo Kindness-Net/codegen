@@ -50,6 +50,23 @@ const auto kWideMultiplicable = std::map<QString, QString>{
 	{"maxWallPaperHeight", "1.0"},
 };
 
+[[nodiscard]] bool IsMessageTypography(const QString &name) {
+	const auto root = name.section('.', 0, 0);
+	return (root == "msgFont")
+		|| (root == "messageTextStyle")
+		|| (root.startsWith("messageMarkdown") && root.endsWith("Style"));
+}
+
+[[nodiscard]] bool IsMessageFontMetric(const QString &name) {
+	return IsMessageTypography(name)
+		&& (name.endsWith(".lineHeight") || name.endsWith(".pre.header"));
+}
+
+[[nodiscard]] bool ExpandMessageTypography(Tag tag, const QString &name) {
+	return IsMessageTypography(name)
+		&& (tag == Tag::Struct || tag == Tag::Font || IsMessageFontMetric(name));
+}
+
 char hexChar(uchar ch) {
 	if (ch < 10) {
 		return '0' + ch;
@@ -303,17 +320,26 @@ QString Generator::valueAssignmentCode(
 		structure::Value value,
 		bool ignoreCopy,
 		const QString& name) const {
+	const auto messageTypography = IsMessageTypography(name);
+	const auto messageMetric = IsMessageFontMetric(name);
+	const auto tag = value.type().tag;
+	// 消息字体从原始尺寸生成，避免继承已缩放样式后重复放大。
+	const auto expandMessage = ExpandMessageTypography(tag, name);
 	auto copy = value.copyOf();
-	if (!ignoreCopy && !copy.isEmpty()) {
+	if (!ignoreCopy && !expandMessage && !copy.isEmpty()) {
 		return "st::" + copy.join('.');
 	}
 
-	switch (value.type().tag) {
+	switch (tag) {
 	case Tag::Invalid: return QString();
 	case Tag::Int: return QString("%1").arg(value.Int());
 	case Tag::Bool: return QString(value.Bool() ? "true" : "false");
 	case Tag::Double: return QString("%1").arg(value.Double());
 	case Tag::Pixels: {
+		if (messageMetric && value.Int() > 0) {
+			return QString("ExtrasUiSettings::getMessageFontSize(%1, scale)")
+				.arg(value.Int());
+		}
 		if (kWideMultiplicable.contains(name)) {
 			return QString("ExtrasUiSettings::getWideMultiplied(%1, %2)").arg(pxValueName(value.Int())).arg(kWideMultiplicable.at(name));
 		}
@@ -357,7 +383,12 @@ QString Generator::valueAssignmentCode(
 			}
 			family = QString("font%1index").arg(familyIndex);
 		}
-		return QString("{ %1, FontFlags::from_raw(%2), %3 }").arg(pxValueName(v.size)).arg(v.flags).arg(family);
+		const auto size = messageTypography
+			? QString("ExtrasUiSettings::getMessageFontSize(%1, scale)")
+				.arg(v.size)
+			: pxValueName(v.size);
+		return QString("{ %1, FontFlags::from_raw(%2), %3 }")
+			.arg(size).arg(v.flags).arg(family);
 	} break;
 	case Tag::Icon: {
 		auto v(value.Icon());
@@ -381,7 +412,10 @@ QString Generator::valueAssignmentCode(
 
 		QStringList fields;
 		for (const auto &field : *value.Fields()) {
-			fields.push_back(valueAssignmentCode(field.variable.value));
+			fields.push_back(valueAssignmentCode(
+				field.variable.value,
+				false,
+				name + '.' + field.variable.name.back()));
 		}
 		return "{ " + fields.join(", ") + " }";
 	} break;
@@ -667,7 +701,7 @@ bool Generator::writeIncludesInSource() {
 	const auto extrasIncluded = !module_.enumVariables([=](const Variable &value) -> bool
 	{
 		for (const auto &name : value.name) {
-			if (kWideMultiplicable.contains(name)) {
+			if (kWideMultiplicable.contains(name) || IsMessageTypography(name)) {
 				return false;
 			}
 		}
@@ -1346,13 +1380,16 @@ bool Generator::writeIconValues() {
 bool Generator::collectUniqueValues() {
 	int fontFamilyIndex = 0;
 	int iconMaskIndex = 0;
-	std::function<bool(const Variable&)> collector = [this, &collector, &fontFamilyIndex, &iconMaskIndex](const Variable &variable) {
+	std::function<bool(const Variable&, const QString&)> collector = [&](
+			const Variable &variable,
+			const QString &name) {
 		auto value = variable.value;
-		if (!value.copyOf().isEmpty()) {
+		const auto tag = value.type().tag;
+		if (!value.copyOf().isEmpty() && !ExpandMessageTypography(tag, name)) {
 			return true;
 		}
 
-		switch (value.type().tag) {
+		switch (tag) {
 		case Tag::Invalid:
 		case Tag::Int:
 		case Tag::Bool:
@@ -1360,7 +1397,11 @@ bool Generator::collectUniqueValues() {
 		case Tag::String:
 		case Tag::Color:
 		case Tag::Align: break;
-		case Tag::Pixels: pxValues_.insert(value.Int(), true); break;
+		case Tag::Pixels: {
+			if (!IsMessageFontMetric(name) || value.Int() <= 0) {
+				pxValues_.insert(value.Int(), true);
+			}
+		} break;
 		case Tag::Point: {
 			auto v(value.Point());
 			pxValues_.insert(v.x, true);
@@ -1380,7 +1421,9 @@ bool Generator::collectUniqueValues() {
 		} break;
 		case Tag::Font: {
 			auto v(value.Font());
-			pxValues_.insert(v.size, true);
+			if (!IsMessageTypography(name)) {
+				pxValues_.insert(v.size, true);
+			}
 			if (!v.family.empty() && !fontFamilies_.contains(v.family)) {
 				fontFamilies_.insert(v.family, ++fontFamilyIndex);
 			}
@@ -1405,7 +1448,9 @@ bool Generator::collectUniqueValues() {
 			}
 
 			for (const auto &field : *fields) {
-				if (!collector(field.variable)) {
+				if (!collector(
+						field.variable,
+						name + '.' + field.variable.name.back())) {
 					return false;
 				}
 			}
@@ -1413,7 +1458,9 @@ bool Generator::collectUniqueValues() {
 		}
 		return true;
 	};
-	return module_.enumVariables(collector);
+	return module_.enumVariables([&](const Variable &variable) {
+		return collector(variable, variable.name.first());
+	});
 }
 
 } // namespace style
